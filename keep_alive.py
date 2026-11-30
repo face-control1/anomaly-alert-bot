@@ -45,6 +45,25 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path.split("?", 1)[0].rstrip("/") == "/api/yookassa/webhook":
+            from bot.payments_yukassa import process_webhook_body
+            from admin_api import notify_yookassa_paid
+            length = min(int(self.headers.get("Content-Length", "0") or 0), 200_000)
+            body = self.rfile.read(length) if length else b"{}"
+            try:
+                result = process_webhook_body(body)
+            except Exception:
+                logger.exception("YooKassa webhook failed")
+                result = None
+            payload = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            if result and result.get("is_new"):
+                notify_yookassa_paid(result)
+            return
         from admin_api import handle_admin_request
         if not handle_admin_request(self):
             self.send_error(404)

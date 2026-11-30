@@ -1,276 +1,198 @@
 """
 Оплата через ЮKassa (карты + СБП).
-Требует: yookassa, apscheduler, sqlalchemy
 
-Env vars:
-  YUKASSA_SHOP_ID   — идентификатор магазина
-  YUKASSA_SECRET    — секретный ключ
-  WEBHOOK_SECRET    — секрет для верификации вебхука (опционально)
+Env:
+  YUKASSA_SHOP_ID         — ShopID магазина
+  YUKASSA_SECRET          — секретный ключ API
+  YUKASSA_RECEIPT_EMAIL   — email для чека 54-ФЗ (если подключена касса)
+  YUKASSA_VAT_CODE        — код НДС в чеке, по умолчанию 1 (без НДС)
 """
-import os
-import hashlib
-import hmac
+from __future__ import annotations
+
+import base64
 import json
 import logging
+import os
 import uuid
-from datetime import datetime, timedelta
 from typing import Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
-from aiogram import Bot
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from database.db import get_ruble_plans
+from database.db import (
+    activate_paid,
+    get_ruble_plans,
+    record_payment,
+    upsert_user,
+)
 
 logger = logging.getLogger(__name__)
 
-# --- Конфигурация ---
-YUKASSA_SHOP_ID: str = os.getenv("YUKASSA_SHOP_ID", "")
-YUKASSA_SECRET: str = os.getenv("YUKASSA_SECRET", "")
-WEBHOOK_SECRET: str = os.getenv("WEBHOOK_SECRET", "")
-
+YUKASSA_SHOP_ID: str = os.getenv("YUKASSA_SHOP_ID", "").strip()
+YUKASSA_SECRET: str = os.getenv("YUKASSA_SECRET", "").strip()
+YUKASSA_RECEIPT_EMAIL: str = os.getenv("YUKASSA_RECEIPT_EMAIL", "").strip()
+YUKASSA_VAT_CODE: int = int(os.getenv("YUKASSA_VAT_CODE", "1") or "1")
 YUKASSA_AVAILABLE = bool(YUKASSA_SHOP_ID and YUKASSA_SECRET)
 
-TRIAL_DAYS = 1
-
-# --- DB helpers (SQLAlchemy / SQLite) ---
-try:
-    from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, Text
-    from sqlalchemy.orm import declarative_base, sessionmaker
-
-    DB_URL = os.getenv("DATABASE_URL", "sqlite:///subscriptions.db")
-    if DB_URL.startswith("postgres://"):
-        DB_URL = DB_URL.replace("postgres://", "postgresql://", 1)
-
-    engine = create_engine(DB_URL, echo=False, connect_args={"check_same_thread": False} if "sqlite" in DB_URL else {})
-    Base = declarative_base()
-    Session = sessionmaker(bind=engine)
-
-    class Subscription(Base):
-        __tablename__ = "subscriptions"
-        id = Column(Integer, primary_key=True, autoincrement=True)
-        user_id = Column(Integer, index=True, nullable=False)
-        plan = Column(String(32), nullable=False)
-        expires_at = Column(DateTime, nullable=False)
-        is_trial = Column(Boolean, default=False)
-        created_at = Column(DateTime, default=datetime.utcnow)
-
-    class PaymentRecord(Base):
-        __tablename__ = "payment_history"
-        id = Column(Integer, primary_key=True, autoincrement=True)
-        user_id = Column(Integer, index=True, nullable=False)
-        payment_id = Column(String(64), unique=True, nullable=False)
-        plan = Column(String(32), nullable=False)
-        amount = Column(Integer, nullable=False)
-        status = Column(String(32), default="pending")
-        created_at = Column(DateTime, default=datetime.utcnow)
-        confirmed_at = Column(DateTime, nullable=True)
-        raw = Column(Text, nullable=True)
-
-    Base.metadata.create_all(engine)
-    DB_OK = True
-
-except Exception as e:
-    logger.warning("payments_yukassa: DB init failed: %s", e)
-    DB_OK = False
+API_BASE = "https://api.yookassa.ru/v3"
 
 
-# --- ЮKassa API ---
-def _yukassa_headers() -> dict:
-    import base64
-    creds = base64.b64encode(f"{YUKASSA_SHOP_ID}:{YUKASSA_SECRET}".encode()).decode()
-    return {
-        "Authorization": f"Basic {creds}",
+def plan_months(plan: dict) -> int:
+    days = int(plan.get("days") or 30)
+    return max(1, round(days / 30))
+
+
+def find_plan(plan_key: str) -> Optional[dict]:
+    return next((item for item in get_ruble_plans() if item["key"] == plan_key), None)
+
+
+def _auth_header() -> str:
+    token = base64.b64encode(f"{YUKASSA_SHOP_ID}:{YUKASSA_SECRET}".encode()).decode()
+    return f"Basic {token}"
+
+
+def _api_headers(*, idempotent: bool = False) -> dict:
+    headers = {
+        "Authorization": _auth_header(),
         "Content-Type": "application/json",
-        "Idempotence-Key": str(uuid.uuid4()),
+    }
+    if idempotent:
+        headers["Idempotence-Key"] = str(uuid.uuid4())
+    return headers
+
+
+def _receipt(plan: dict) -> Optional[dict]:
+    if not YUKASSA_RECEIPT_EMAIL:
+        return None
+    amount = f"{int(plan['price'])}.00"
+    return {
+        "customer": {"email": YUKASSA_RECEIPT_EMAIL},
+        "items": [{
+            "description": f"Подписка MOEX HELP, {plan['label']}"[:128],
+            "quantity": "1.00",
+            "amount": {"value": amount, "currency": "RUB"},
+            "vat_code": YUKASSA_VAT_CODE,
+            "payment_subject": "service",
+            "payment_mode": "full_payment",
+        }],
     }
 
 
 async def create_payment(user_id: int, plan_key: str, return_url: str) -> Optional[dict]:
-    """Создаёт платёж в ЮKassa, возвращает {"payment_id": ..., "confirmation_url": ...}"""
+    """Создаёт платёж в ЮKassa, возвращает payment_id и confirmation_url."""
     if not YUKASSA_AVAILABLE:
-        logger.error("ЮKassa не настроена (YUKASSA_SHOP_ID/YUKASSA_SECRET не заданы)")
+        logger.error("ЮKassa не настроена (YUKASSA_SHOP_ID/YUKASSA_SECRET)")
         return None
 
-    plan = next((item for item in get_ruble_plans() if item["key"] == plan_key), None)
-    if plan:
-        plan = {**plan, "description": f"Подписка {plan['label']}"}
+    plan = find_plan(plan_key)
     if not plan:
         return None
 
     import aiohttp
 
     payload = {
-        "amount": {"value": str(plan["price"]) + ".00", "currency": "RUB"},
+        "amount": {"value": f"{int(plan['price'])}.00", "currency": "RUB"},
         "confirmation": {"type": "redirect", "return_url": return_url},
         "capture": True,
-        "description": f"[user:{user_id}] {plan['description']}",
-        "metadata": {"user_id": str(user_id), "plan": plan_key},
+        "description": f"MOEX HELP {plan['label']} #{user_id}"[:128],
+        "metadata": {
+            "user_id": str(user_id),
+            "plan": plan_key,
+            "months": str(plan_months(plan)),
+        },
     }
+    receipt = _receipt(plan)
+    if receipt:
+        payload["receipt"] = receipt
 
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                "https://api.yookassa.ru/v3/payments",
+                f"{API_BASE}/payments",
                 json=payload,
-                headers=_yukassa_headers(),
+                headers=_api_headers(idempotent=True),
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 data = await resp.json()
-                if resp.status == 200:
-                    payment_id = data["id"]
-                    conf_url = data.get("confirmation", {}).get("confirmation_url", "")
-                    _record_payment(user_id, payment_id, plan_key, plan["price"])
-                    return {"payment_id": payment_id, "confirmation_url": conf_url}
-                else:
-                    logger.error("ЮKassa create_payment error %d: %s", resp.status, data)
-    except Exception as e:
-        logger.error("ЮKassa create_payment exception: %s", e)
+                if resp.status in (200, 201):
+                    return {
+                        "payment_id": data["id"],
+                        "confirmation_url": data.get("confirmation", {}).get("confirmation_url", ""),
+                    }
+                logger.error("ЮKassa create_payment error %d: %s", resp.status, data)
+    except Exception:
+        logger.exception("ЮKassa create_payment failed")
     return None
 
 
-def _record_payment(user_id: int, payment_id: str, plan: str, amount: int):
-    if not DB_OK:
-        return
-    with Session() as db:
-        db.add(PaymentRecord(user_id=user_id, payment_id=payment_id, plan=plan, amount=amount))
-        db.commit()
-
-
-def confirm_payment(payment_id: str, raw_event: dict) -> Optional[int]:
-    """
-    Обрабатывает событие payment.succeeded.
-    Возвращает user_id если подписка успешно активирована.
-    """
-    if not DB_OK:
+def fetch_payment(payment_id: str) -> Optional[dict]:
+    if not YUKASSA_AVAILABLE or not payment_id:
+        return None
+    req = Request(
+        f"{API_BASE}/payments/{payment_id}",
+        headers=_api_headers(),
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.error("ЮKassa fetch_payment failed: %s", exc)
         return None
 
-    metadata = raw_event.get("object", {}).get("metadata", {})
-    user_id_str = metadata.get("user_id")
+
+def apply_succeeded_payment(payment: dict) -> Optional[dict]:
+    """Активирует подписку по подтверждённому платежу. Идемпотентно."""
+    if payment.get("status") != "succeeded" or not payment.get("paid"):
+        return None
+
+    metadata = payment.get("metadata") or {}
+    user_id_raw = metadata.get("user_id")
     plan_key = metadata.get("plan")
-
-    if not user_id_str or not plan_key:
-        logger.warning("confirm_payment: нет metadata в событии")
+    if not user_id_raw or not plan_key:
+        logger.warning("ЮKassa payment %s без metadata", payment.get("id"))
         return None
 
-    user_id = int(user_id_str)
-    plan = next((item for item in get_ruble_plans() if item["key"] == plan_key), None)
+    user_id = int(user_id_raw)
+    plan = find_plan(plan_key)
     if not plan:
+        logger.error("ЮKassa неизвестный тариф %s", plan_key)
         return None
 
-    with Session() as db:
-        # Обновляем запись платежа
-        pr = db.query(PaymentRecord).filter_by(payment_id=payment_id).first()
-        if pr:
-            pr.status = "succeeded"
-            pr.confirmed_at = datetime.utcnow()
-            pr.raw = json.dumps(raw_event, ensure_ascii=False)[:2000]
+    months = int(metadata.get("months") or plan_months(plan))
+    amount = int(float((payment.get("amount") or {}).get("value") or plan["price"]))
+    payment_id = str(payment["id"])
+    is_new = record_payment(user_id, payment_id, amount, "RUB", user_id)
+    if is_new:
+        upsert_user(user_id)
+        activate_paid(user_id, months)
+        logger.info("ЮKassa подписка: user_id=%s plan=%s months=%s", user_id, plan_key, months)
+    else:
+        logger.info("ЮKassa повторное уведомление проигнорировано: %s", payment_id)
 
-        # Продлеваем / создаём подписку
-        sub = db.query(Subscription).filter_by(user_id=user_id).first()
-        now = datetime.utcnow()
-        if sub and sub.expires_at > now:
-            # Продлеваем от текущей даты истечения
-            sub.expires_at = sub.expires_at + timedelta(days=plan["days"])
-        else:
-            if sub:
-                sub.expires_at = now + timedelta(days=plan["days"])
-                sub.plan = plan_key
-                sub.is_trial = False
-                sub.created_at = now
-            else:
-                db.add(Subscription(
-                    user_id=user_id,
-                    plan=plan_key,
-                    expires_at=now + timedelta(days=plan["days"]),
-                    is_trial=False,
-                ))
-        db.commit()
-
-    logger.info("Подписка активирована: user_id=%d plan=%s", user_id, plan_key)
-    return user_id
+    return {
+        "user_id": user_id,
+        "plan": plan,
+        "months": months,
+        "amount": amount,
+        "is_new": is_new,
+        "payment_id": payment_id,
+    }
 
 
-def activate_trial(user_id: int) -> bool:
-    """Активирует пробный период. Возвращает False если уже использован."""
-    if not DB_OK:
-        return False
-    with Session() as db:
-        existing = db.query(Subscription).filter_by(user_id=user_id).first()
-        if existing:
-            return False  # уже есть подписка или триал
-        # Проверяем историю платежей
-        any_payment = db.query(PaymentRecord).filter_by(user_id=user_id).first()
-        if any_payment:
-            return False
-        db.add(Subscription(
-            user_id=user_id,
-            plan="trial",
-            expires_at=datetime.utcnow() + timedelta(days=TRIAL_DAYS),
-            is_trial=True,
-        ))
-        db.commit()
-    return True
-
-
-def get_subscription(user_id: int) -> Optional[dict]:
-    """Возвращает dict с info о подписке или None."""
-    if not DB_OK:
+def process_webhook_body(body: bytes) -> Optional[dict]:
+    try:
+        event = json.loads(body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning("ЮKassa webhook: невалидный JSON")
         return None
-    with Session() as db:
-        sub = db.query(Subscription).filter_by(user_id=user_id).first()
-        if not sub:
-            return None
-        return {
-            "plan": sub.plan,
-            "expires_at": sub.expires_at,
-            "is_trial": sub.is_trial,
-            "is_active": sub.expires_at > datetime.utcnow(),
-            "days_left": (sub.expires_at - datetime.utcnow()).days,
-        }
 
+    if event.get("event") != "payment.succeeded":
+        return None
 
-def is_subscribed(user_id: int) -> bool:
-    sub = get_subscription(user_id)
-    return sub is not None and sub["is_active"]
-
-
-# --- Вебхук верификация ---
-def verify_webhook(body: bytes, signature: str) -> bool:
-    """Проверяет подпись вебхука ЮKassa (SHA-256 HMAC)."""
-    if not WEBHOOK_SECRET:
-        return True  # если секрет не задан — не проверяем
-    expected = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature)
-
-
-# --- APScheduler напоминания ---
-def setup_expiry_reminders(scheduler: AsyncIOScheduler, bot: Bot):
-    """Планирует ежедневную проверку и рассылку напоминаний об истечении подписки."""
-
-    async def _send_reminders():
-        if not DB_OK:
-            return
-        now = datetime.utcnow()
-        reminders = [1, 2, 3]  # за сколько дней до конца слать
-        with Session() as db:
-            subs = db.query(Subscription).filter(Subscription.expires_at > now).all()
-            for sub in subs:
-                days_left = (sub.expires_at - now).days
-                if days_left in reminders:
-                    plan_info = next((item for item in get_ruble_plans() if item["key"] == sub.plan), {})
-                    plan_label = plan_info.get("label", sub.plan)
-                    try:
-                        await bot.send_message(
-                            sub.user_id,
-                            f"⏰ <b>Напоминание</b>\n\n"
-                            f"Ваша подписка <b>{plan_label}</b> истекает через "
-                            f"<b>{days_left} {'день' if days_left == 1 else 'дня'}</b>.\n\n"
-                            f"Продлите подписку, чтобы не потерять доступ к алертам. "
-                            f"Используйте /subscribe для продления.",
-                            parse_mode="HTML",
-                        )
-                    except Exception as e:
-                        logger.debug("Reminder send error user %d: %s", sub.user_id, e)
-
-    # Запускаем проверку ежедневно в 9:00 UTC
-    scheduler.add_job(_send_reminders, "cron", hour=9, minute=0, id="expiry_reminders", replace_existing=True)
-    logger.info("Expiry reminders scheduled")
+    payment_id = str((event.get("object") or {}).get("id") or "")
+    payment = fetch_payment(payment_id)
+    if not payment:
+        payment = event.get("object") if isinstance(event.get("object"), dict) else None
+    if not payment:
+        return None
+    return apply_succeeded_payment(payment)

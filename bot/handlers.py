@@ -1030,8 +1030,8 @@ async def cb_pay_yukassa(cb: CallbackQuery) -> None:
 
     await cb.message.edit_text(
         "💳 <b>Подписка за рубли</b>\n\n"
-        + ("Выберите тариф:\n\n" if is_ready else
-           "Рублёвые тарифы уже подготовлены. Подключение оплаты через ЮKassa завершается — списаний пока не будет.\n\n")
+        + ("Выберите тариф. Откроется защищённая страница ЮMoney — карта или СБП.\n\n" if is_ready else
+           "Рублёвые тарифы уже подготовлены. Ключ ЮKassa ещё не задан на сервере — списаний пока не будет.\n\n")
         + "✅ Банковская карта или СБП\n"
         "🔒 Безопасная оплата через ЮKassa",
         reply_markup=_yukassa_plans_kb(),
@@ -1097,33 +1097,26 @@ async def cb_yukassa_plan(cb: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "trial_yukassa")
 async def cb_trial_yukassa(cb: CallbackQuery) -> None:
-    """Активирует пробный период (ЮKassa вариант)."""
-    try:
-        from bot.payments_yukassa import activate_trial, is_subscribed, TRIAL_DAYS
-    except ImportError:
-        await cb.answer("Пробный период недоступен.", show_alert=True)
-        return
-
+    """Активирует пробный период (тот же, что кнопка «Попробовать 24 часа»)."""
     uid = cb.from_user.id
-    if is_subscribed(uid):
+    if has_active_subscription(uid):
         await cb.answer("У вас уже есть активная подписка!", show_alert=True)
         return
-
-    ok = activate_trial(uid)
-    if ok:
-        await cb.message.edit_text(
-            f"🎉 <b>Пробный период на {TRIAL_DAYS} дней активирован!</b>\n\n"
-            "Вы будете получать все алерты об аномалиях на бирже.\n"
-            "После окончания периода оформите подписку командой /subscribe.",
-            reply_markup=back_kb(),
-            parse_mode="HTML",
-        )
-        await cb.answer("Пробный период активирован!")
-    else:
+    if had_trial(uid):
         await cb.answer(
             "Пробный период уже был использован. Оформите платную подписку.",
             show_alert=True,
         )
+        return
+    activate_trial(uid)
+    await cb.message.edit_text(
+        "🎉 <b>Пробный период на 24 часа активирован!</b>\n\n"
+        "Вы будете получать все алерты об аномалиях на бирже.\n"
+        "После окончания периода оформите подписку командой /subscribe.",
+        reply_markup=back_kb(),
+        parse_mode="HTML",
+    )
+    await cb.answer("Пробный период активирован!")
 
 
 @router.message(Command("subscribe"))

@@ -29,3 +29,9 @@ services:
         value: "2.5"
       - key: MIN_SIGNAL_VALUE_RUB
         value: "250000"
+      - key: YUKASSA_SHOP_ID
+        sync: false
+      - key: YUKASSA_SECRET
+        sync: false
+      - key: YUKASSA_RECEIPT_EMAIL
+        sync: false

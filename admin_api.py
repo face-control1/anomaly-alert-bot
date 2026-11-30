@@ -61,6 +61,32 @@ def configure_admin_api(bot, loop: asyncio.AbstractEventLoop) -> None:
     _bot, _loop = bot, loop
 
 
+def notify_yookassa_paid(result: dict) -> None:
+    if _bot is None or _loop is None:
+        return
+    user_id = int(result["user_id"])
+    plan = result.get("plan") or {}
+    months = int(result.get("months") or 1)
+    amount = int(result.get("amount") or 0)
+    label = plan.get("label") or f"{months} мес."
+
+    async def _send() -> None:
+        await _bot.send_message(
+            user_id,
+            "✅ <b>Оплата прошла успешно!</b>\n\n"
+            f"Тариф: <b>{label}</b>\n"
+            f"Сумма: <b>{amount} ₽</b>\n"
+            f"Подписка активна на <b>{months} мес.</b>\n\n"
+            "Алерты уже идут. Настройте бумаги в «📋 Мои тикеры».",
+            parse_mode="HTML",
+        )
+
+    try:
+        asyncio.run_coroutine_threadsafe(_send(), _loop)
+    except Exception:
+        logger.exception("Не удалось отправить уведомление об оплате ЮKassa user=%s", user_id)
+
+
 def _json_safe(value):
     if isinstance(value, datetime):
         return value.isoformat()
