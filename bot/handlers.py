@@ -100,6 +100,9 @@ async def cmd_start(msg: Message, command: CommandObject) -> None:
             register_referral(msg.from_user.id, int(command.args[4:]))
         except ValueError:
             pass
+    if command.args and command.args.startswith("pay_"):
+        await _send_yookassa_invoice(msg, msg.from_user.id, command.args[4:])
+        return
     name = html.escape(msg.from_user.first_name or "трейдер")
     banner_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "moex-help-banner.png")
     if os.path.exists(banner_path):
@@ -1040,59 +1043,77 @@ async def cb_pay_yukassa(cb: CallbackQuery) -> None:
     await cb.answer()
 
 
-@router.callback_query(F.data.startswith("yk_plan:"))
-async def cb_yukassa_plan(cb: CallbackQuery) -> None:
-    """Создаёт платёж ЮKassa для выбранного тарифа."""
-    plan_key = cb.data.split(":", 1)[1]
-    try:
-        from bot.payments_yukassa import create_payment
-    except ImportError:
-        await cb.answer("Оплата недоступна.", show_alert=True)
-        return
+async def _send_yookassa_invoice(target: Message | CallbackQuery, user_id: int, plan_key: str) -> None:
+    """Создаёт платёж ЮKassa и отправляет ссылку в чат."""
+    from bot.payments_yukassa import YUKASSA_AVAILABLE, create_payment
 
     plan = next((item for item in get_ruble_plans() if item["key"] == plan_key), None)
+    send = target.message.edit_text if isinstance(target, CallbackQuery) else target.answer
     if not plan:
-        await cb.answer("Неизвестный тариф.", show_alert=True)
+        if isinstance(target, CallbackQuery):
+            await target.answer("Неизвестный тариф.", show_alert=True)
+        else:
+            await target.answer("Неизвестный тариф. Откройте меню «Купить».")
         return
-
-    from bot.payments_yukassa import YUKASSA_AVAILABLE
     if not YUKASSA_AVAILABLE:
-        await cb.answer(
-            f"Тариф «{plan['label']}» — {plan['price']} ₽. Оплата скоро будет подключена.",
-            show_alert=True,
-        )
+        text = f"Тариф «{plan['label']}» — {plan['price']} ₽. Ключ ЮKassa ещё не задан."
+        if isinstance(target, CallbackQuery):
+            await target.answer(text, show_alert=True)
+        else:
+            await target.answer(text)
         return
 
-    await cb.answer("Создаём ссылку на оплату...", show_alert=False)
+    if isinstance(target, CallbackQuery):
+        await target.answer()
+        try:
+            await target.message.edit_text("⏳ Создаём ссылку на оплату…", parse_mode="HTML")
+        except Exception:
+            pass
 
-    # return_url — ссылка на бота (пользователь вернётся сюда после оплаты)
-    return_url = f"https://t.me/{(await cb.bot.get_me()).username}"
-    result = await create_payment(cb.from_user.id, plan_key, return_url)
-
-    if not result:
-        await cb.message.edit_text(
-            "❌ Не удалось создать платёж. Попробуйте позже или оплатите через Telegram Stars.",
+    bot = target.bot if isinstance(target, CallbackQuery) else target.bot
+    me = await bot.get_me()
+    result = await create_payment(user_id, plan_key, f"https://t.me/{me.username}")
+    if not result or not result.get("confirmation_url"):
+        await send(
+            "❌ Не удалось создать платёж в ЮKassa.\n"
+            "Попробуйте ещё раз или оплатите через Telegram Stars.",
             reply_markup=back_kb("buy"),
         )
         return
 
     pay_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=f"💳 Оплатить {plan['price']} ₽",
-            url=result["confirmation_url"],
-        )],
+        [InlineKeyboardButton(text=f"💳 Оплатить {plan['price']} ₽", url=result["confirmation_url"])],
         [InlineKeyboardButton(text="🔙 Назад", callback_data="buy")],
     ])
-
-    await cb.message.edit_text(
+    await send(
         f"💳 <b>Оплата через ЮKassa</b>\n\n"
         f"Тариф: <b>{plan['label']}</b>\n"
         f"Сумма: <b>{plan['price']} ₽</b>\n\n"
-        "Нажмите кнопку ниже для перехода к оплате.\n"
+        "Нажмите кнопку ниже — откроется страница ЮMoney (карта или СБП).\n"
         "После оплаты подписка активируется автоматически.",
         reply_markup=pay_kb,
         parse_mode="HTML",
     )
+
+
+@router.callback_query(F.data.startswith("yk_plan:"))
+async def cb_yukassa_plan(cb: CallbackQuery) -> None:
+    """Создаёт платёж ЮKassa для выбранного тарифа."""
+    try:
+        await _send_yookassa_invoice(cb, cb.from_user.id, cb.data.split(":", 1)[1])
+    except Exception:
+        logger.exception("YooKassa invoice failed")
+        try:
+            await cb.message.edit_text(
+                "❌ Не удалось открыть оплату. Попробуйте ещё раз.",
+                reply_markup=back_kb("buy"),
+            )
+        except Exception:
+            pass
+        try:
+            await cb.answer("Ошибка оплаты", show_alert=True)
+        except Exception:
+            pass
 
 
 @router.callback_query(F.data == "trial_yukassa")

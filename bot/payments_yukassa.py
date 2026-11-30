@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 YUKASSA_SHOP_ID: str = os.getenv("YUKASSA_SHOP_ID", "").strip()
 YUKASSA_SECRET: str = os.getenv("YUKASSA_SECRET", "").strip()
-YUKASSA_RECEIPT_EMAIL: str = os.getenv("YUKASSA_RECEIPT_EMAIL", "").strip()
+YUKASSA_RECEIPT_EMAIL: str = os.getenv("YUKASSA_RECEIPT_EMAIL", "kassa@moexhelp.ru").strip()
 YUKASSA_VAT_CODE: int = int(os.getenv("YUKASSA_VAT_CODE", "1") or "1")
 YUKASSA_AVAILABLE = bool(YUKASSA_SHOP_ID and YUKASSA_SECRET)
 
@@ -60,15 +60,13 @@ def _api_headers(*, idempotent: bool = False) -> dict:
     return headers
 
 
-def _receipt(plan: dict) -> Optional[dict]:
-    if not YUKASSA_RECEIPT_EMAIL:
-        return None
+def _receipt(plan: dict) -> dict:
     amount = f"{int(plan['price'])}.00"
     return {
         "customer": {"email": YUKASSA_RECEIPT_EMAIL},
         "items": [{
             "description": f"Подписка MOEX HELP, {plan['label']}"[:128],
-            "quantity": "1.00",
+            "quantity": 1.0,
             "amount": {"value": amount, "currency": "RUB"},
             "vat_code": YUKASSA_VAT_CODE,
             "payment_subject": "service",
@@ -78,7 +76,7 @@ def _receipt(plan: dict) -> Optional[dict]:
 
 
 async def create_payment(user_id: int, plan_key: str, return_url: str) -> Optional[dict]:
-    """Создаёт платёж в ЮKassa, возвращает payment_id и confirmation_url."""
+    """Создаёт платёж в ЮKassa. Возвращает dict с confirmation_url или None."""
     if not YUKASSA_AVAILABLE:
         logger.error("ЮKassa не настроена (YUKASSA_SHOP_ID/YUKASSA_SECRET)")
         return None
@@ -87,7 +85,7 @@ async def create_payment(user_id: int, plan_key: str, return_url: str) -> Option
     if not plan:
         return None
 
-    import aiohttp
+    import httpx
 
     payload = {
         "amount": {"value": f"{int(plan['price'])}.00", "currency": "RUB"},
@@ -99,26 +97,24 @@ async def create_payment(user_id: int, plan_key: str, return_url: str) -> Option
             "plan": plan_key,
             "months": str(plan_months(plan)),
         },
+        "receipt": _receipt(plan),
     }
-    receipt = _receipt(plan)
-    if receipt:
-        payload["receipt"] = receipt
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
                 f"{API_BASE}/payments",
                 json=payload,
                 headers=_api_headers(idempotent=True),
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                data = await resp.json()
-                if resp.status in (200, 201):
-                    return {
-                        "payment_id": data["id"],
-                        "confirmation_url": data.get("confirmation", {}).get("confirmation_url", ""),
-                    }
-                logger.error("ЮKassa create_payment error %d: %s", resp.status, data)
+            )
+            data = resp.json()
+            if resp.status_code in (200, 201):
+                url = (data.get("confirmation") or {}).get("confirmation_url") or ""
+                if not url:
+                    logger.error("ЮKassa платеж без confirmation_url: %s", data)
+                    return None
+                return {"payment_id": data["id"], "confirmation_url": url, "plan": plan}
+            logger.error("ЮKassa create_payment error %d: %s", resp.status_code, data)
     except Exception:
         logger.exception("ЮKassa create_payment failed")
     return None

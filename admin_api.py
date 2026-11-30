@@ -178,6 +178,8 @@ def handle_admin_request(handler) -> bool:
                 "subscription_price_stars": config["subscription_price_stars"],
                 "ruble_plans": config["ruble_plans"],
                 "trial_hours": 24,
+                "yookassa_enabled": bool(os.getenv("YUKASSA_SHOP_ID", "").strip() and os.getenv("YUKASSA_SECRET", "").strip()),
+                "bot_url": "https://t.me/MoexHelp_bot",
             })
         return True
     if not parsed.path.startswith("/api/admin/"):
